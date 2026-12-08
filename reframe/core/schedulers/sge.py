@@ -18,45 +18,41 @@ import reframe.utility.osext as osext
 from reframe.core.backends import register_scheduler
 from reframe.core.exceptions import JobSchedulerError
 from reframe.core.schedulers.pbs import PbsJobScheduler
+from reframe.core.schedulers.request import JobRequest
 from reframe.utility import seconds_to_hms
 
 _run_strict = functools.partial(osext.run_command, check=True)
 
 
+class SgeRequest(JobRequest):
+    prefix = '#$'
+
+    def directives(self):
+        options = [f'-N "{self.name}"', f'-o {self.stdout}', f'-e {self.stderr}',
+                   f'-wd {self.workdir}']
+        if self.time_limit is not None:
+            options.append('-l h_rt=%d:%d:%d' % seconds_to_hms(self.time_limit))
+
+        # SGE has historically omitted partition access.
+        options.extend(self.options + self.cli_options)
+        return [self._as_directive(opt) for opt in options]
+
+    def submit_args(self):
+        return ['-o', self.stdout, '-e', self.stderr]
+
+
 @register_scheduler('sge')
 class SgeJobScheduler(PbsJobScheduler):
+    request_cls = SgeRequest
+
     def __init__(self):
-        self._prefix = '#$'
         self._submit_timeout = self.get_option('job_submit_timeout')
-
-    def emit_preamble(self, job):
-        preamble = [
-            self._format_option(f'-N "{job.name}"'),
-            self._format_option(f'-o {job.stdout}'),
-            self._format_option(f'-e {job.stderr}'),
-            self._format_option(f'-wd {job.workdir}')
-        ]
-
-        if job.time_limit is not None:
-            h, m, s = seconds_to_hms(job.time_limit)
-            preamble.append(
-                self._format_option(f'-l h_rt=%d:%d:%d' % (h, m, s))
-            )
-
-        # Emit the rest of the options
-        options = job.options + job.cli_options
-        for opt in options:
-            if opt.startswith('#'):
-                preamble.append(opt)
-            else:
-                preamble.append(self._format_option(opt))
-
-        return preamble
+        self._sched_access_in_submit = False
 
     def submit(self, job):
         # `-o` and `-e` options are only recognized in command line by the PBS,
         # SGE, and Slurm wrappers.
-        cmd = f'qsub -o {job.stdout} -e {job.stderr} {job.script_filename}'
+        cmd = ['qsub', *job._request.submit_args(), job.script_filename]
         completed = _run_strict(cmd, timeout=self._submit_timeout)
         jobid_match = re.search(r'^Your job (?P<jobid>\S+)', completed.stdout)
         if not jobid_match:

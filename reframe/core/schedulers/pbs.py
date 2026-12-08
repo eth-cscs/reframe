@@ -125,9 +125,6 @@ class PbsJobScheduler(sched.JobScheduler):
         self._submit_timeout = self.get_option('job_submit_timeout')
         self._sched_access_in_submit = self.get_option('sched_access_in_submit')
 
-    def _format_option(self, option):
-        return self._prefix + ' ' + option
-
     def make_job(self, *args, **kwargs):
         return _PbsJob(*args, **kwargs)
 
