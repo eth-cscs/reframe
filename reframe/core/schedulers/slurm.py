@@ -12,6 +12,7 @@ import shlex
 import time
 from argparse import ArgumentParser
 from contextlib import suppress
+from dataclasses import dataclass
 
 import reframe.core.logging as logging
 import reframe.core.runtime as rt
@@ -22,6 +23,7 @@ from reframe.core.exceptions import (SpawnedProcessError,
                                      JobBlockedError,
                                      JobSchedulerError,
                                      SkipTestError)
+from reframe.core.schedulers.request import JobRequest
 from reframe.utility import nodelist_abbrev, seconds_to_hms
 
 
@@ -67,6 +69,150 @@ def slurm_state_pending(state):
 
 
 _run_strict = functools.partial(osext.run_command, check=True)
+
+
+@dataclass(frozen=True, kw_only=True)
+class SlurmRequest(JobRequest):
+    name: str
+    stdout: str
+    stderr: str
+    num_tasks: int | None
+    num_tasks_per_node: int | None
+    num_tasks_per_core: int | None
+    num_tasks_per_socket: int | None
+    num_cpus_per_task: int | None
+    time_limit: float | None
+    exclusive_access: bool
+    use_smt: bool | None
+    pin_nodes: tuple[str, ...]
+    sched_access_in_submit: bool
+    use_nodes_option: bool
+
+    @property
+    def prefix(self) -> str:
+        return '#SBATCH'
+
+    def _is_directive(self, option: str) -> bool:
+        return re.match(r'#\w+', option) is not None
+
+    @classmethod
+    def from_job(
+        cls, job: sched.Job, *, sched_access_in_submit: bool,
+        use_nodes_option: bool
+    ) -> 'SlurmRequest':
+        return cls(
+            sched_access=tuple(job.sched_access),
+            options=tuple(job.options),
+            cli_options=tuple(job.cli_options),
+            name=job.name,
+            stdout=job.stdout,
+            stderr=job.stderr,
+            num_tasks=job.num_tasks,
+            num_tasks_per_node=job.num_tasks_per_node,
+            num_tasks_per_core=job.num_tasks_per_core,
+            num_tasks_per_socket=job.num_tasks_per_socket,
+            num_cpus_per_task=job.num_cpus_per_task,
+            time_limit=job.time_limit,
+            exclusive_access=job.exclusive_access,
+            use_smt=job.use_smt,
+            pin_nodes=tuple(job.pin_nodes),
+            sched_access_in_submit=sched_access_in_submit,
+            use_nodes_option=use_nodes_option,
+        )
+
+    @functools.cached_property
+    def is_array(self) -> bool:
+        parser = ArgumentParser()
+        parser.add_argument('-a', '--array')
+        parsed, _ = parser.parse_known_args(self.options + self.cli_options)
+        return bool(parsed.array)
+
+    @functools.cached_property
+    def _resolved_options(self):
+        """Return effective access, job and CLI options in emission order."""
+        parser = ArgumentParser(add_help=False, allow_abbrev=False)
+        parser.add_argument('-C', '--constraint')
+
+        def normalize_constraint(option):
+            # argparse accepts '--constraint=mc', but not '--constraint mc'
+            # when the latter is passed as one entry.
+            return re.sub(r'^--constraint[ \t]+(?=\S)', '--constraint=', option)
+
+        def extract_constraint(options):
+            parsed, other_options = parser.parse_known_args(
+                map(normalize_constraint, options)
+            )
+            return parsed.constraint, tuple(other_options)
+
+        original = self.sched_access, self.options, self.cli_options
+        access_constraint, other_access = extract_constraint(self.sched_access)
+        if not access_constraint:
+            return original
+
+        job_constraint, other_job = extract_constraint(self.options)
+        cli_constraint, other_cli = extract_constraint(self.cli_options)
+        if job_constraint:
+            # TODO: Should we merge all three? Currently job wins over CLI.
+            merged = f'({access_constraint.strip()})&({job_constraint.strip()})'
+        elif cli_constraint:
+            merged = f'({access_constraint.strip()})&({cli_constraint.strip()})'
+        else:
+            return original
+
+        access_options = (f'--constraint={merged}', *other_access)
+        return access_options, other_job, other_cli
+
+    def directives(self) -> list[str]:
+        suffix = '_%a' if self.is_array else ''
+        fields = (
+            ('--job-name="{}"', self.name),
+            ('--ntasks={}', self.num_tasks),
+            ('--ntasks-per-node={}', self.num_tasks_per_node),
+            ('--ntasks-per-core={}', self.num_tasks_per_core),
+            ('--ntasks-per-socket={}', self.num_tasks_per_socket),
+            ('--cpus-per-task={}', self.num_cpus_per_task),
+            ('--output={}' + suffix, self.stdout),
+            ('--error={}' + suffix, self.stderr),
+        )
+        directives = [
+            f'{self.prefix} {template.format(value)}'
+            for template, value in fields
+            if value is not None
+        ]
+        if self.time_limit is not None:
+            h, m, s = seconds_to_hms(self.time_limit)
+            directives.append(f'{self.prefix} --time={int(h)}:{int(m)}:{int(s)}')
+
+        if self.exclusive_access:
+            directives.append(f'{self.prefix} --exclusive')
+
+        if self.use_nodes_option and self.num_tasks is not None:
+            num_nodes = self.num_tasks // (self.num_tasks_per_node or 1)
+            directives.append(f'{self.prefix} --nodes={num_nodes}')
+
+        if self.pin_nodes:
+            nodes = nodelist_abbrev(self.pin_nodes)
+            directives.append(f'{self.prefix} --nodelist={nodes}')
+
+        access_options, job_options, cli_options = self._resolved_options
+        if not self.sched_access_in_submit:
+            directives.extend(f'{self.prefix} {opt}' for opt in access_options)
+
+        if self.use_smt is not None:
+            hint = 'multithread' if self.use_smt else 'nomultithread'
+            directives.append(f'{self.prefix} --hint={hint}')
+
+        for option in job_options + cli_options:
+            directives.append(self._as_directive(option))
+
+        return directives
+
+    def submit_args(self) -> list[str]:
+        if not self.sched_access_in_submit:
+            return []
+
+        access_options, _, _ = self._resolved_options
+        return shlex.split(' '.join(access_options))
 
 
 class _SlurmJob(sched.Job):
@@ -163,115 +309,17 @@ class SlurmJobScheduler(sched.JobScheduler):
 
         return _SlurmJob(*args, **kwargs)
 
-    def _format_option(self, var, option):
-        if var is not None:
-            return self._prefix + ' ' + option.format(var)
-        else:
-            return ''
-
     def emit_preamble(self, job):
-        preamble = [
-            self._format_option(job.name, '--job-name="{0}"'),
-            self._format_option(job.num_tasks, '--ntasks={0}'),
-            self._format_option(job.num_tasks_per_node,
-                                '--ntasks-per-node={0}'),
-            self._format_option(job.num_tasks_per_core,
-                                '--ntasks-per-core={0}'),
-            self._format_option(job.num_tasks_per_socket,
-                                '--ntasks-per-socket={0}'),
-            self._format_option(job.num_cpus_per_task, '--cpus-per-task={0}'),
-        ]
-
-        # Determine if job refers to a Slurm job array, by looking into the
-        # job.options and job.cli_options
-        jobarr_parser = ArgumentParser()
-        jobarr_parser.add_argument('-a', '--array')
-        parsed_args, _ = jobarr_parser.parse_known_args(
-            job.options + job.cli_options
+        job._request = SlurmRequest.from_job(
+            job,
+            sched_access_in_submit=self._sched_access_in_submit,
+            use_nodes_option=self._use_nodes_opt,
         )
-        if parsed_args.array:
-            job._is_array = True
+        job._is_array = job._request.is_array
+        if job.is_array:
             self.log('Slurm job is a job array')
 
-        # Slurm replaces '%a' by the corresponding SLURM_ARRAY_TASK_ID
-        outfile_fmt = '--output={0}' + ('_%a' if job.is_array else '')
-        errfile_fmt = '--error={0}' + ('_%a' if job.is_array else '')
-        preamble += [self._format_option(job.stdout, outfile_fmt),
-                     self._format_option(job.stderr, errfile_fmt)]
-
-        if job.time_limit is not None:
-            h, m, s = seconds_to_hms(job.time_limit)
-            preamble.append(
-                self._format_option('%d:%d:%d' % (h, m, s), '--time={0}')
-            )
-
-        if job.exclusive_access:
-            preamble.append(
-                self._format_option(job.exclusive_access, '--exclusive')
-            )
-
-        if self._use_nodes_opt and job.num_tasks is not None:
-            num_tasks_per_node = job.num_tasks_per_node or 1
-            num_nodes = job.num_tasks // num_tasks_per_node
-            preamble.append(self._format_option(num_nodes, '--nodes={0}'))
-
-        if job.use_smt is None:
-            hint = None
-        else:
-            hint = 'multithread' if job.use_smt else 'nomultithread'
-
-        if job.pin_nodes:
-            preamble.append(
-                self._format_option(
-                    nodelist_abbrev(job.pin_nodes),
-                    '--nodelist={0}'
-                )
-            )
-
-        # Combine constraints in `sched_access`
-        #
-        # We AND the constraints defined in `sched_access` with those in
-        # either the `job.options` or `job.cli_options`. We essentially "move"
-        # the option from the source option list to `sched_access` as if the
-        # user has specified all the constraint in `sched_access`. We can then
-        # move with the preamble generation or the submission normally.
-        c_parser = ArgumentParser()
-        c_parser.add_argument('-C', '--constraint')
-        access, access_other = c_parser.parse_known_args(job.sched_access)
-        job_opts, other_job_opts = c_parser.parse_known_args(job.options)
-        cli_opts, other_cli_opts = c_parser.parse_known_args(job.cli_options)
-        if access.constraint and (job_opts.constraint or cli_opts.constraint):
-            constraints = [access.constraint]
-            if job_opts.constraint:
-                constraints.append(job_opts.constraint)
-                job.options = other_job_opts
-            else:
-                constraints.append(cli_opts.constraint)
-                job._cli_options = other_cli_opts
-
-            arg = '&'.join(f'({c.strip()})' for c in constraints)
-            job._sched_access = [f'--constraint={arg}'] + access_other
-
-        if not self._sched_access_in_submit:
-            for opt in job.sched_access:
-                preamble.append(f'{self._prefix} {opt}')
-
-        preamble.append(self._format_option(hint, '--hint={0}'))
-        prefix_patt = re.compile(r'(#\w+)')
-        for opt in job.options + job.cli_options:
-            if opt.strip().startswith(('-C', '--constraint')):
-                if access.constraint:
-                    # Constraints are already combined with the `sched_access`
-                    # and processed
-                    continue
-
-            if not prefix_patt.match(opt):
-                preamble.append('%s %s' % (self._prefix, opt))
-            else:
-                preamble.append(opt)
-
-        # Filter out empty statements before returning
-        return list(filter(None, preamble))
+        return job._request.directives()
 
     def sbatch(self, args):
         '''Run sbatch using a clean environment
@@ -290,15 +338,10 @@ class SlurmJobScheduler(sched.JobScheduler):
                          logging.DEBUG)
                 del os.environ[var]
 
-            cmd = ' '.join(['sbatch'] + args)
-            return _run_strict(cmd, timeout=self._submit_timeout)
+            return _run_strict(['sbatch', *args], timeout=self._submit_timeout)
 
     def submit(self, job):
-        sbatch_args = []
-        if self._sched_access_in_submit:
-            sbatch_args += job.sched_access
-
-        sbatch_args += [job.script_filename]
+        sbatch_args = [*job._request.submit_args(), job.script_filename]
         intervals = itertools.cycle([1, 2, 3])
         while True:
             try:

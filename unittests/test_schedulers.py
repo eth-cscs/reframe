@@ -9,6 +9,7 @@ import re
 import signal
 import socket
 import time
+from unittest.mock import Mock
 
 import reframe.core.runtime as rt
 import reframe.utility.osext as osext
@@ -565,6 +566,26 @@ def test_submit_unqualified_hostnames(make_exec_ctx, make_job, local_only):
     assert minimal_job.nodelist == [hostname]
 
 
+@pytest.mark.parametrize('job_options, cli_options, expected_array', [
+    (['--array=0-1'], [], True),
+    ([], ['-a 0-1'], True),
+    ([], [], False),
+])
+def test_prepare_job_array(make_job, slurm_only, job_options, cli_options,
+                           expected_array):
+    job = make_job(sched_options=cli_options)
+    job.options = job_options
+    prepare_job(job)
+
+    assert job.is_array is expected_array
+    suffix = '_%a' if expected_array else ''
+    with open(job.script_filename) as fp:
+        lines = fp.read().splitlines()
+
+    assert f'#SBATCH --output={job.stdout}{suffix}' in lines
+    assert f'#SBATCH --error={job.stderr}{suffix}' in lines
+
+
 def test_submit_job_array(make_job, slurm_only, exec_ctx):
     job = make_job(sched_access=exec_ctx.access)
     job.options = ['--array=0-1']
@@ -644,9 +665,11 @@ def test_no_empty_lines_in_preamble(minimal_job):
         assert line != ''
 
 
-def test_combined_access_constraint(make_job, slurm_only):
+@pytest.mark.parametrize('option', ['-C c2&c3', '--constraint=c2&c3',
+                                    '--constraint c2&c3'])
+def test_combined_access_constraint(make_job, slurm_only, option):
     job = make_job(sched_access=['--constraint=c1', '-A acct', '-p part'])
-    job.options = ['-C c2&c3']
+    job.options = [option]
     prepare_job(job)
     with open(job.script_filename) as fp:
         script_content = fp.read()
@@ -684,7 +707,14 @@ def test_combined_access_verbatim_constraint(make_job, slurm_only):
     assert re.search(r'(?m)^#SBATCH -C c3$', script_content)
 
 
-def test_sched_access_in_submit(make_job):
+def test_prepare_pinned_nodes(make_job, slurm_only):
+    job = make_job()
+    job.pin_nodes = ['nid001', 'nid002']
+    prepare_job(job)
+    assert '#SBATCH --nodelist=nid[001-002]' in job.script_contents.splitlines()
+
+
+def test_sched_access_in_submit(make_job, monkeypatch):
     job = make_job(sched_access=['--constraint=c1', '-A acct'])
     job.options = ['--constraint=c2', '--xyz']
     job.scheduler._sched_access_in_submit = True
@@ -702,6 +732,13 @@ def test_sched_access_in_submit(make_job):
     if job.scheduler.registered_name in ('slurm', 'squeue'):
         # Constraints are combined in `sched_access` for Slurm backends
         assert '--constraint' not in script_content
+        sbatch = Mock()
+        sbatch.return_value.stdout = 'Submitted batch job 123'
+        monkeypatch.setattr(job.scheduler, 'sbatch', sbatch)
+        job.submit()
+        sbatch.assert_called_once_with([
+            '--constraint=(c1)&(c2)', '-A', 'acct', job.script_filename
+        ])
     else:
         assert '--constraint=c1' not in script_content
 
