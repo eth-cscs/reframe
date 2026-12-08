@@ -13,35 +13,40 @@ from reframe.core.logging import getlogger
 from reframe.core.schedulers.slurm import SlurmRequest
 
 
+def slurm_version():
+    '''Return the Slurm version of ``srun``, or :obj:`None` if unknown.
+
+    :meta private:
+    '''
+
+    try:
+        out = osext.run_command('srun --version')
+    except Exception:
+        return None
+
+    match = re.search(r'slurm(-wlm)? (\d+)\.(\d+)\.(\d+)', out.stdout)
+    if not match:
+        return None
+
+    # We cannot pass to semver strings like 22.05.1 directly because it is not
+    # a valid version string for semver. We need to remove all the leading
+    # zeros.
+    return semver.VersionInfo(match.group(2), match.group(3), match.group(4))
+
+
 @register_launcher('srun')
 class SrunLauncher(JobLauncher):
     def __init__(self):
         self.options = []
         self.use_cpus_per_task = True
-        try:
-            out = osext.run_command('srun --version')
-            match = re.search(r'slurm(-wlm)? (\d+)\.(\d+)\.(\d+)', out.stdout)
-            if match:
-                # We cannot pass to semver strings like 22.05.1 directly
-                # because it is not a valid version string for semver. We
-                # need to remove all the leading zeros.
-                slurm_version = (
-                    semver.VersionInfo(
-                        match.group(2), match.group(3), match.group(4)
-                    )
-                )
-                if slurm_version < semver.VersionInfo(22, 5, 0):
-                    self.use_cpus_per_task = False
-            else:
-                getlogger().debug(
-                    'could not get version of Slurm, --cpus-per-task will be '
-                    'set according to the num_cpus_per_task attribute'
-                )
-        except Exception:
+        slurm_ver = slurm_version()
+        if slurm_ver is None:
             getlogger().debug(
                 'could not get version of Slurm, --cpus-per-task will be set '
                 'according to the num_cpus_per_task attribute'
             )
+        elif slurm_ver < semver.VersionInfo(22, 5, 0):
+            self.use_cpus_per_task = False
 
     def command(self, job):
         ret = ['srun']
