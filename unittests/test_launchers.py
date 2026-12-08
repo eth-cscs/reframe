@@ -12,8 +12,9 @@ from reframe.core.warnings import ReframeDeprecationWarning
 
 
 @pytest.fixture(params=[
-    'alps', 'clush', 'launcherwrapper', 'local', 'mpiexec', 'mpirun', 'pdsh',
-    'srun', 'srunalloc', 'ssh', 'upcrun', 'upcxx-run', 'lrun', 'lrun-gpu'
+    'alps', 'clush', 'hqsrun', 'launcherwrapper', 'local', 'mpiexec', 'mpirun',
+    'pdsh', 'srun', 'srunalloc', 'ssh', 'upcrun', 'upcxx-run', 'lrun',
+    'lrun-gpu'
 ])
 def launcher(request):
     if request.param == 'launcherwrapper':
@@ -120,11 +121,26 @@ def test_srunalloc_omits_partition_access(make_job):
     ]
 
 
+def test_hqsrun_overlap(make_job):
+    launcher = getlauncher('hqsrun')()
+    launcher.use_overlap = True
+    job = make_job(launcher)
+    job.exclusive_access = True
+    assert launcher.command(job) == [
+        'srun', '--job-name=fake_job', '--ntasks=1',
+        '${HQ_NUM_NODES:+--nodes=$HQ_NUM_NODES}',
+        '${HQ_NODE_FILE:+--nodefile=$HQ_NODE_FILE}', '--overlap'
+    ]
+
+
 def test_run_command(job):
     launcher_name = type(job.launcher).registered_name
     # This is relevant only for the srun launcher, because it may
     # run in different platforms with older versions of Slurm
     job.launcher.use_cpus_per_task = True
+    if launcher_name == 'hqsrun':
+        # Depends on the Slurm version; see `test_hqsrun_overlap`
+        job.launcher.use_overlap = False
     command = job.launcher.run_command(job)
     if launcher_name == 'alps':
         assert command == 'aprun -n 4 -N 2 -d 2 -j 0 --foo'
@@ -165,6 +181,21 @@ def test_run_command(job):
                            '--gres=gpu:4 '
                            '--fake '
                            '--foo')
+    elif launcher_name == 'hqsrun':
+        # The job options are in the allocation, and HQ gives the job whole
+        # nodes, so no `--exclusive`
+        assert command == ('srun '
+                           '--job-name=fake_job '
+                           '--time=0:10:0 '
+                           '--ntasks=4 '
+                           '--ntasks-per-node=2 '
+                           '--ntasks-per-core=1 '
+                           '--ntasks-per-socket=1 '
+                           '--cpus-per-task=2 '
+                           '--hint=multithread '
+                           '${HQ_NUM_NODES:+--nodes=$HQ_NUM_NODES} '
+                           '${HQ_NODE_FILE:+--nodefile=$HQ_NODE_FILE} '
+                           '--foo')
     elif launcher_name == 'ssh':
         assert command == 'ssh -o BatchMode=yes -l user -p 22222 --foo host'
     elif launcher_name in ('clush', 'pdsh'):
@@ -189,6 +220,9 @@ def test_run_command_minimal(minimal_job, use_modifiers):
     # This is relevant only for the srun launcher, because it may
     # run in different platforms with older versions of Slurm
     minimal_job.launcher.use_cpus_per_task = True
+    if launcher_name == 'hqsrun':
+        # Depends on the Slurm version; see `test_hqsrun_overlap`
+        minimal_job.launcher.use_overlap = False
     if use_modifiers and launcher_name != 'launcherwrapper':
         minimal_job.launcher.modifier = 'ddt'
         minimal_job.launcher.modifier_options = ['--offline']
@@ -215,6 +249,13 @@ def test_run_command_minimal(minimal_job, use_modifiers):
         assert command == (f'{prefix}srun '
                            '--job-name=fake_job '
                            '--ntasks=1 '
+                           '--foo')
+    elif launcher_name == 'hqsrun':
+        assert command == (f'{prefix}srun '
+                           '--job-name=fake_job '
+                           '--ntasks=1 '
+                           '${HQ_NUM_NODES:+--nodes=$HQ_NUM_NODES} '
+                           '${HQ_NODE_FILE:+--nodefile=$HQ_NODE_FILE} '
                            '--foo')
     elif launcher_name == 'ssh':
         assert command == f'{prefix}ssh -o BatchMode=yes --foo host'
