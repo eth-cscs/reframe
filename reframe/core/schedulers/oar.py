@@ -18,6 +18,7 @@ import reframe.utility.osext as osext
 from reframe.core.backends import register_scheduler
 from reframe.core.exceptions import JobError, JobSchedulerError
 from reframe.core.schedulers.pbs import PbsJobScheduler
+from reframe.core.schedulers.request import JobRequest
 from reframe.utility import seconds_to_hms
 
 
@@ -55,65 +56,29 @@ def oar_state_pending(state):
 _run_strict = functools.partial(osext.run_command, check=True)
 
 
+class OarRequest(JobRequest):
+    prefix = '#OAR'
+
+    def directives(self):
+        tasks_per_node = self.num_tasks_per_node or 1
+        nodes = (self.num_tasks or 1) // tasks_per_node
+        resources = f'-l /host={nodes}/core={tasks_per_node}'
+        if self.time_limit is not None:
+            resources += ',walltime=%d:%d:%d' % seconds_to_hms(self.time_limit)
+
+        options = (f'-n "{self.name}"', f'-O {self.stdout}', f'-E {self.stderr}',
+                   resources, *self.script_access, *self.options, *self.cli_options)
+        return [self._as_directive(opt) for opt in options]
+
+
 @register_scheduler('oar')
 class OarJobScheduler(PbsJobScheduler):
-    def __init__(self):
-        self._prefix = '#OAR'
-        self._submit_timeout = self.get_option('job_submit_timeout')
-        self._sched_access_in_submit = self.get_option(
-            'sched_access_in_submit'
-        )
-
-    def emit_preamble(self, job):
-        # host is de-facto nodes and core is number of cores requested per node
-        # number of sockets can also be specified using cpu={num_sockets}
-        tasks_opt = '-l /host={num_nodes}/core={num_tasks_per_node}'
-
-        # Same reason as oarsub, we give full path to output and error files to
-        # avoid writing them in the working dir
-        preamble = [
-            self._format_option(f'-n "{job.name}"'),
-            self._format_option(f'-O {job.stdout}'),
-            self._format_option(f'-E {job.stderr}'),
-        ]
-
-        if job.time_limit is not None:
-            h, m, s = seconds_to_hms(job.time_limit)
-            tasks_opt += ',walltime=%d:%d:%d' % (h, m, s)
-
-        # Get number of nodes in the reservation
-        num_tasks = job.num_tasks or 1
-        num_tasks_per_node = job.num_tasks_per_node or 1
-        num_nodes = num_tasks // num_tasks_per_node
-
-        # Emit main resource reservation option
-        options = [tasks_opt.format(
-            num_nodes=num_nodes, num_tasks_per_node=num_tasks_per_node,
-        )]
-
-        if not self._sched_access_in_submit:
-            options += job.sched_access
-
-        # Emit the rest of the options
-        options += job.options + job.cli_options
-        for opt in options:
-            if opt.startswith('#'):
-                preamble.append(opt)
-            else:
-                preamble.append(self._format_option(opt))
-
-        return preamble
+    request_cls = OarRequest
 
     def submit(self, job):
         # OAR batch submission mode needs full path to the job script
         job_script_fullpath = os.path.join(job.workdir, job.script_filename)
-        cmd_parts = ['oarsub']
-        if self._sched_access_in_submit:
-            cmd_parts += job.sched_access
-
-        # OAR needs -S to submit job in batch mode
-        cmd_parts += ['-S', job_script_fullpath]
-        cmd = ' '.join(cmd_parts)
+        cmd = ['oarsub', *job._request.submit_args(), '-S', job_script_fullpath]
         completed = _run_strict(cmd, timeout=self._submit_timeout)
         jobid_match = re.search(r'.*OAR_JOB_ID=(?P<jobid>\S+)',
                                 completed.stdout)

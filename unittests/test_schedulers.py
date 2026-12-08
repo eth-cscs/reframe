@@ -718,6 +718,7 @@ def test_prepare_pinned_nodes(make_job, slurm_only):
     ('pbs', '123'),
     ('pbspro', '123'),
     ('torque', '123'),
+    ('oar', 'OAR_JOB_ID=123'),
 ])
 def test_batch_submit_access_args(backend, submit_output, tmp_path, monkeypatch):
     scheduler = getscheduler(backend)()
@@ -736,7 +737,10 @@ def test_batch_submit_access_args(backend, submit_output, tmp_path, monkeypatch)
     job.submit()
 
     access = ['-A', 'acct']
-    expected = ['qsub', *access, '-o', job.stdout, '-e', job.stderr, script]
+    if backend == 'oar':
+        expected = ['oarsub', *access, '-S', script]
+    else:
+        expected = ['qsub', *access, '-o', job.stdout, '-e', job.stderr, script]
 
     assert run.call_args.args == (expected,)
 
