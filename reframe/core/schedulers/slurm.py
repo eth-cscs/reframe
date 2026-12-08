@@ -175,15 +175,49 @@ class SlurmRequest(JobRequest):
         filters, _ = parser.parse_known_args(args)
         return filters, args
 
-    def directives(self) -> list[str]:
-        suffix = '_%a' if self.is_array else ''
-        fields = (
-            ('--job-name="{}"', self.name),
+    def _time_option(self):
+        h, m, s = seconds_to_hms(self.time_limit)
+        return f'--time={int(h)}:{int(m)}:{int(s)}'
+
+    def _hint_option(self):
+        return '--hint=multithread' if self.use_smt else '--hint=nomultithread'
+
+    def _task_fields(self):
+        return (
             ('--ntasks={}', self.num_tasks),
             ('--ntasks-per-node={}', self.num_tasks_per_node),
             ('--ntasks-per-core={}', self.num_tasks_per_core),
             ('--ntasks-per-socket={}', self.num_tasks_per_socket),
             ('--cpus-per-task={}', self.num_cpus_per_task),
+        )
+
+    def srun_args(self) -> list[str]:
+        args = []
+        if self.name:
+            args.append(f'--job-name={self.name}')
+
+        if self.time_limit:
+            args.append(self._time_option())
+
+        args.extend(fmt.format(value) for fmt, value in self._task_fields()
+                    if value)
+        if self.exclusive_access:
+            args.append('--exclusive')
+
+        if self.use_smt is not None:
+            args.append(self._hint_option())
+
+        # TODO: Should srunalloc honor partition access when srun requests
+        # the allocation itself (e.g. with the local scheduler)?
+        args.extend(opt for opt in self.options + self.cli_options
+                    if not opt.startswith('#'))
+        return args
+
+    def directives(self) -> list[str]:
+        suffix = '_%a' if self.is_array else ''
+        fields = (
+            ('--job-name="{}"', self.name),
+            *self._task_fields(),
             ('--output={}' + suffix, self.stdout),
             ('--error={}' + suffix, self.stderr),
         )
@@ -193,8 +227,7 @@ class SlurmRequest(JobRequest):
             if value is not None
         ]
         if self.time_limit is not None:
-            h, m, s = seconds_to_hms(self.time_limit)
-            directives.append(f'{self.prefix} --time={int(h)}:{int(m)}:{int(s)}')
+            directives.append(self._as_directive(self._time_option()))
 
         if self.exclusive_access:
             directives.append(f'{self.prefix} --exclusive')
@@ -212,8 +245,7 @@ class SlurmRequest(JobRequest):
             directives.extend(f'{self.prefix} {opt}' for opt in access_options)
 
         if self.use_smt is not None:
-            hint = 'multithread' if self.use_smt else 'nomultithread'
-            directives.append(f'{self.prefix} --hint={hint}')
+            directives.append(self._as_directive(self._hint_option()))
 
         for option in job_options + cli_options:
             directives.append(self._as_directive(option))

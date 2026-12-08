@@ -111,6 +111,15 @@ def minimal_job(make_job, launcher):
     return minimal_job
 
 
+def test_srunalloc_omits_partition_access(make_job):
+    launcher = getlauncher('srunalloc')()
+    job = make_job(launcher, sched_access=['-C gpu'])
+    job.options = ['--constraint mc']
+    assert launcher.command(job) == [
+        'srun', '--job-name=fake_job', '--ntasks=1', '--constraint mc'
+    ]
+
+
 def test_run_command(job):
     launcher_name = type(job.launcher).registered_name
     # This is relevant only for the srun launcher, because it may
