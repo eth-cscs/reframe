@@ -73,19 +73,10 @@ _run_strict = functools.partial(osext.run_command, check=True)
 
 @dataclass(frozen=True, kw_only=True)
 class SlurmRequest(JobRequest):
-    name: str
-    stdout: str
-    stderr: str
-    num_tasks: int | None
-    num_tasks_per_node: int | None
     num_tasks_per_core: int | None
     num_tasks_per_socket: int | None
-    num_cpus_per_task: int | None
-    time_limit: float | None
-    exclusive_access: bool
     use_smt: bool | None
     pin_nodes: tuple[str, ...]
-    sched_access_in_submit: bool
     use_nodes_option: bool
 
     @property
@@ -100,23 +91,11 @@ class SlurmRequest(JobRequest):
         cls, job: sched.Job, *, sched_access_in_submit: bool,
         use_nodes_option: bool
     ) -> 'SlurmRequest':
-        return cls(
-            sched_access=tuple(job.sched_access),
-            options=tuple(job.options),
-            cli_options=tuple(job.cli_options),
-            name=job.name,
-            stdout=job.stdout,
-            stderr=job.stderr,
-            num_tasks=job.num_tasks,
-            num_tasks_per_node=job.num_tasks_per_node,
+        return super().from_job(
+            job, sched_access_in_submit=sched_access_in_submit,
             num_tasks_per_core=job.num_tasks_per_core,
             num_tasks_per_socket=job.num_tasks_per_socket,
-            num_cpus_per_task=job.num_cpus_per_task,
-            time_limit=job.time_limit,
-            exclusive_access=job.exclusive_access,
-            use_smt=job.use_smt,
-            pin_nodes=tuple(job.pin_nodes),
-            sched_access_in_submit=sched_access_in_submit,
+            use_smt=job.use_smt, pin_nodes=tuple(job.pin_nodes),
             use_nodes_option=use_nodes_option,
         )
 
@@ -240,9 +219,8 @@ class SlurmRequest(JobRequest):
             nodes = nodelist_abbrev(self.pin_nodes)
             directives.append(f'{self.prefix} --nodelist={nodes}')
 
-        access_options, job_options, cli_options = self._resolved_options
-        if not self.sched_access_in_submit:
-            directives.extend(f'{self.prefix} {opt}' for opt in access_options)
+        _, job_options, cli_options = self._resolved_options
+        directives.extend(f'{self.prefix} {opt}' for opt in self.script_access)
 
         if self.use_smt is not None:
             directives.append(self._as_directive(self._hint_option()))
@@ -252,12 +230,10 @@ class SlurmRequest(JobRequest):
 
         return directives
 
-    def submit_args(self) -> list[str]:
-        if not self.sched_access_in_submit:
-            return []
-
+    @property
+    def effective_access(self):
         access_options, _, _ = self._resolved_options
-        return shlex.split(' '.join(access_options))
+        return access_options
 
 
 class _SlurmJob(sched.Job):
