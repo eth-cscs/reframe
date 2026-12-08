@@ -18,73 +18,44 @@ import reframe.utility.osext as osext
 from reframe.core.backends import register_scheduler
 from reframe.core.exceptions import JobSchedulerError
 from reframe.core.schedulers.pbs import PbsJobScheduler
+from reframe.core.schedulers.request import JobRequest
 
 _run_strict = functools.partial(osext.run_command, check=True)
 
 
+class LsfRequest(JobRequest):
+    prefix = '#BSUB'
+
+    def directives(self):
+        options = [f'-J {self.name}', f'-o {self.stdout}', f'-e {self.stderr}']
+        if self.num_tasks is not None:
+            if self.num_tasks_per_node is not None:
+                options.append(f'-nnodes {self.num_tasks // self.num_tasks_per_node}')
+            else:
+                options.append(f'-n {self.num_tasks}')
+
+        if self.num_cpus_per_task is not None:
+            options.append(f'-R "affinity[core({self.num_cpus_per_task})]"')
+
+        if self.time_limit is not None:
+            options.append(f'-W {int(self.time_limit // 60)}')
+
+        # LSF prefixes access entries even when they start with '#'.
+        lines = [f'{self.prefix} {opt}' for opt in (*options, *self.script_access)]
+        lines.extend(self._as_directive(opt) for opt in self.options + self.cli_options)
+        if self.exclusive_access:
+            lines.append(self._as_directive('-x'))
+
+        return lines
+
+
 @register_scheduler('lsf')
 class LsfJobScheduler(PbsJobScheduler):
-    def __init__(self):
-        self._prefix = '#BSUB'
-        self._submit_timeout = self.get_option('job_submit_timeout')
-        self._sched_access_in_submit = self.get_option(
-            'sched_access_in_submit'
-        )
-
-    def _format_option(self, var, option):
-        if var is not None:
-            return self._prefix + ' ' + option.format(var)
-        else:
-            return ''
-
-    def emit_preamble(self, job):
-        preamble = [
-            self._format_option(job.name, '-J {0}'),
-            self._format_option(job.stdout, '-o {0}'),
-            self._format_option(job.stderr, '-e {0}'),
-        ]
-
-        if job.num_tasks is not None and job.num_tasks_per_node is not None:
-            num_nodes = job.num_tasks // job.num_tasks_per_node
-            preamble.append(self._format_option(num_nodes, '-nnodes {0}'))
-        else:
-            preamble.append(self._format_option(job.num_tasks, '-n {0}'))
-
-        if job.num_cpus_per_task is not None:
-            preamble.append(self._format_option(job.num_cpus_per_task,
-                                                '-R "affinity[core({0})]"'))
-
-        # add job time limit in minutes
-        if job.time_limit is not None:
-            preamble.append(
-                f'{self._prefix} -W {int(job.time_limit // 60)}'
-            )
-
-        if not self._sched_access_in_submit:
-            for opt in job.sched_access:
-                preamble.append(f'{self._prefix} {opt}')
-
-        # emit the rest of the options
-        options = job.options + job.cli_options
-        for opt in options:
-            if opt.startswith('#'):
-                preamble.append(opt)
-            else:
-                preamble.append(self._prefix + ' ' + opt)
-
-        if job.exclusive_access:
-            preamble.append(f'{self._prefix} -x')
-
-        # Filter out empty statements before returning
-        return list(filter(None, preamble))
+    request_cls = LsfRequest
 
     def submit(self, job):
         with open(job.script_filename, 'r') as fp:
-            cmd_parts = ['bsub']
-            if self._sched_access_in_submit:
-                cmd_parts += job.sched_access
-
-            cmd = ' '.join(cmd_parts)
+            cmd = ['bsub', *job._request.submit_args()]
             completed = _run_strict(cmd, stdin=fp)
 
         jobid_match = re.search(r'^Job <(?P<jobid>\S+)> is submitted',
