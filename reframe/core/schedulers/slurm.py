@@ -162,6 +162,19 @@ class SlurmRequest(JobRequest):
         access_options = (f'--constraint={merged}', *other_access)
         return access_options, other_job, other_cli
 
+    def node_filter_options(self):
+        """Return node selection filters and argv for the partition probe."""
+        args = [token for source in self._resolved_options
+                for option in source for token in shlex.split(option)]
+        parser = ArgumentParser()
+        parser.add_argument('--reservation')
+        parser.add_argument('-p', '--partition')
+        parser.add_argument('-w', '--nodelist')
+        parser.add_argument('-C', '--constraint')
+        parser.add_argument('-x', '--exclude')
+        filters, _ = parser.parse_known_args(args)
+        return filters, args
+
     def directives(self) -> list[str]:
         suffix = '_%a' if self.is_array else ''
         fields = (
@@ -309,12 +322,15 @@ class SlurmJobScheduler(sched.JobScheduler):
 
         return _SlurmJob(*args, **kwargs)
 
-    def emit_preamble(self, job):
-        job._request = SlurmRequest.from_job(
+    def _make_request(self, job):
+        return SlurmRequest.from_job(
             job,
             sched_access_in_submit=self._sched_access_in_submit,
             use_nodes_option=self._use_nodes_opt,
         )
+
+    def emit_preamble(self, job):
+        job._request = self._make_request(job)
         job._is_array = job._request.is_array
         if job.is_array:
             self.log('Slurm job is a job array')
@@ -416,28 +432,14 @@ class SlurmJobScheduler(sched.JobScheduler):
             osext.concat_files(job.stderr, *err_glob, overwrite=True)
 
     def filternodes(self, job, nodes):
-        # Collect options that restrict node selection, but we need to first
-        # create a mutable list out of the immutable SequenceView that
-        # sched_access is
-        options = job.sched_access + job.options + job.cli_options
-
-        # Properly split lexically all the arguments in the options list so as
-        # to treat correctly entries such as '--option foo'.
-        options = list(itertools.chain.from_iterable(shlex.split(opt)
-                                                     for opt in options))
-        option_parser = ArgumentParser()
-        option_parser.add_argument('--reservation')
-        option_parser.add_argument('-p', '--partition')
-        option_parser.add_argument('-w', '--nodelist')
-        option_parser.add_argument('-C', '--constraint')
-        option_parser.add_argument('-x', '--exclude')
+        # The final task count is not known until after node selection.
+        filters, options = self._make_request(job).node_filter_options()
         self.log(f'Filtering by Slurm options: {" ".join(options)}')
-        parsed_args, _ = option_parser.parse_known_args(options)
-        reservation = parsed_args.reservation
-        partitions = parsed_args.partition
-        nodelist = parsed_args.nodelist
-        constraints = parsed_args.constraint
-        exclude_nodes = parsed_args.exclude
+        reservation = filters.reservation
+        partitions = filters.partition
+        nodelist = filters.nodelist
+        constraints = filters.constraint
+        exclude_nodes = filters.exclude
         if reservation:
             reservation = reservation.strip()
             nodes &= self._get_reservation_nodes(reservation)

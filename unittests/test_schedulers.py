@@ -1235,6 +1235,15 @@ def test_flex_alloc_valid_constraint_opt(make_flexible_job):
     assert job.num_tasks == 12
 
 
+def test_flex_alloc_combines_access_and_job_constraints(make_flexible_job):
+    job = make_flexible_job('idle', sched_access=['-C f3'])
+    job.options = ['--constraint f1']
+    prepare_job(job)
+
+    # Both idle nodes have f1, but only nid0003 also has f3.
+    assert job.num_tasks == job.num_tasks_per_node
+
+
 def test_flex_alloc_valid_multiple_constraints(make_flexible_job):
     job = make_flexible_job('all')
     job.options = ['-C f1&f3']
