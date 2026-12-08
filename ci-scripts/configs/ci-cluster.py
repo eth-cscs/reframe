@@ -9,6 +9,14 @@ site_configuration = {
             'name': 'pseudo-cluster',
             'descr': 'CI Slurm-based pseudo cluster',
             'hostnames': ['login'],
+            # The scheduler unit tests create the schedulers outside any
+            # partition, so the HyperQueue options are set system-wide. The
+            # short idle timeout releases the nodes quickly, since every
+            # test starts its own HyperQueue server.
+            'sched_options': {
+                'hq_alloc_time_limit': 600,
+                'hq_alloc_idle_timeout': 5,
+            },
             'partitions': [
                 {
                     'name': 'login',
@@ -47,6 +55,18 @@ site_configuration = {
                     'scheduler': 'pbs',
                     'launcher': 'mpiexec',
                     'access': ['-p all'],
+                    'environs': ['gnu', 'clang']
+                },
+                {
+                    'name': 'compute-hyperqueue',
+                    'descr': 'HyperQueue compute nodes',
+                    'scheduler': 'hyperqueue',
+                    'launcher': 'hqsrun',
+                    'access': ['-p all'],
+                    'sched_options': {
+                        'hq_alloc_time_limit': 600,
+                        'hq_alloc_idle_timeout': 5,
+                    },
                     'environs': ['gnu', 'clang']
                 }
             ]
