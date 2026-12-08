@@ -3,8 +3,10 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-import semver
+import dataclasses
 import re
+
+import semver
 
 import reframe.utility.osext as osext
 from reframe.core.backends import register_launcher
@@ -149,6 +151,46 @@ class SrunAllocationLauncher(JobLauncher):
             job, sched_access_in_submit=False, use_nodes_option=False
         )
         return ['srun', *request.srun_args()]
+
+
+@register_launcher('hqsrun')
+class HyperQueueSrunLauncher(SrunAllocationLauncher):
+    '''Launcher for jobs of the ``hyperqueue`` scheduler.
+
+    Restricts ``srun`` to the nodes that HyperQueue assigned to the job.
+    '''
+
+    def __init__(self):
+        super().__init__()
+
+        # Slurm 20.11 up to 22.05 needs `--overlap` to share the CPUs of the
+        # HQ worker's step; older versions share them anyway and lack the
+        # option
+        version = slurm_version()
+        self.use_overlap = (
+            version is None or
+            semver.VersionInfo(20, 11, 0) <= version <
+            semver.VersionInfo(22, 5, 0)
+        )
+
+    def command(self, job):
+        request = dataclasses.replace(
+            SlurmRequest.from_job(job, sched_access_in_submit=False,
+                                  use_nodes_option=False),
+            # Already in the allocation, which the step inherits
+            options=(), cli_options=(),
+            # HQ gives the job whole workers
+            exclusive_access=False,
+        )
+        ret = ['srun', *request.srun_args(),
+               # Expand to nothing outside HQ, so the job script can still
+               # be run by hand inside an allocation
+               '${HQ_NUM_NODES:+--nodes=$HQ_NUM_NODES}',
+               '${HQ_NODE_FILE:+--nodefile=$HQ_NODE_FILE}']
+        if self.use_overlap:
+            ret.append('--overlap')
+
+        return ret
 
 
 @register_launcher('lrun')
