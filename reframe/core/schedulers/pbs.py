@@ -9,8 +9,6 @@
 # - Initial version submitted by Rafael Escovar, ASML
 #
 
-from dataclasses import dataclass
-
 import functools
 import os
 import itertools
@@ -73,10 +71,9 @@ class _PbsJob(sched.Job):
         return self._completed
 
 
-@dataclass(frozen=True, kw_only=True)
 class PbsRequest(JobRequest):
     prefix = '#PBS'
-    TASKS_OPT: str = ('-l select={num_nodes}:mpiprocs={num_tasks_per_node}'
+    TASKS_OPT = ('-l select={num_nodes}:mpiprocs={num_tasks_per_node}'
                  ':ncpus={num_cpus_per_node}')
 
     def directives(self):
@@ -116,10 +113,13 @@ class PbsRequest(JobRequest):
         return [*super().submit_args(), '-o', self.stdout, '-e', self.stderr]
 
 
+class TorqueRequest(PbsRequest):
+    TASKS_OPT = '-l nodes={num_nodes}:ppn={num_cpus_per_node}'
+
+
 @register_scheduler('pbs')
 class PbsJobScheduler(sched.JobScheduler):
     request_cls = PbsRequest
-    TASKS_OPT = PbsRequest.TASKS_OPT
 
     def __init__(self):
         self._submit_timeout = self.get_option('job_submit_timeout')
@@ -133,8 +133,7 @@ class PbsJobScheduler(sched.JobScheduler):
 
     def emit_preamble(self, job):
         job._request = self.request_cls.from_job(
-            job, sched_access_in_submit=self._sched_access_in_submit,
-            TASKS_OPT=self.TASKS_OPT,
+            job, sched_access_in_submit=self._sched_access_in_submit
         )
         return job._request.directives()
 
@@ -297,7 +296,7 @@ class PbsJobScheduler(sched.JobScheduler):
 
 @register_scheduler('torque')
 class TorqueJobScheduler(PbsJobScheduler):
-    TASKS_OPT = '-l nodes={num_nodes}:ppn={num_cpus_per_node}'
+    request_cls = TorqueRequest
 
     def _query_exit_code(self, job):
         '''Try to retrieve the exit code of a past job.'''

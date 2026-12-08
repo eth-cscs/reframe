@@ -717,6 +717,7 @@ def test_prepare_pinned_nodes(make_job, slurm_only):
 @pytest.mark.parametrize('backend, submit_output', [
     ('pbs', '123'),
     ('pbspro', '123'),
+    ('torque', '123'),
 ])
 def test_batch_submit_access_args(backend, submit_output, tmp_path, monkeypatch):
     scheduler = getscheduler(backend)()
@@ -730,7 +731,7 @@ def test_batch_submit_access_args(backend, submit_output, tmp_path, monkeypatch)
 
     run = Mock()
     run.return_value.stdout = submit_output
-    module = 'pbs' if backend == 'pbspro' else backend
+    module = 'pbs' if backend in ('pbspro', 'torque') else backend
     monkeypatch.setattr(f'reframe.core.schedulers.{module}._run_strict', run)
     job.submit()
 
