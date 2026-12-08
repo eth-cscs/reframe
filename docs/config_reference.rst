@@ -305,6 +305,20 @@ System Partition Configuration
    Supported schedulers are the following:
 
    - ``flux``: Jobs will be launched using the `Flux Framework <https://flux-framework.org/>`_ scheduler.
+   - ``hyperqueue``: Jobs will be launched as `HyperQueue <https://it4innovations.github.io/hyperqueue/>`__ jobs.
+     HyperQueue requests Slurm allocations for its workers itself, using the ``hq_alloc_*`` scheduler options, and runs each job on whole nodes of an allocation.
+     A job gets ``num_tasks / num_tasks_per_node`` nodes, rounded up; if the test does not set :attr:`~reframe.core.pipeline.RegressionTest.num_tasks_per_node`, it gets one node per task, so multi-task tests should set it.
+     The allocations are always requested with ``--exclusive``.
+
+     The allocations get the same ``#SBATCH`` options as the job would get with the ``slurm`` backend, from the partition's :attr:`~config.systems.partitions.access`, the job options and the test's resources, except for the job name, output, time limit and the task layout, such as ``--ntasks-per-node`` and ``--cpus-per-task``.
+     HyperQueue sets the name, output and time limit of the allocations itself, and the task layout is passed to ``srun`` by the ``hqsrun`` launcher instead.
+     Jobs whose allocation options and node count are the same share a HyperQueue server, and so its allocations.
+
+     The following are not supported: job options that are not ``#SBATCH`` options, such as ``#DW ...``, job arrays, pinning jobs to nodes with :option:`--distribute`, and flexible node allocation.
+
+     The ``hq`` binary must be in the ``PATH`` and in the same path on the compute nodes, and :attr:`~config.systems.partitions.sched_options.hq_server_prefix` must be on a filesystem that is shared with the compute nodes.
+     ReFrame stops its HyperQueue servers when it exits; if it is killed with ``SIGKILL``, they keep running and must be stopped by hand with ``hq --server-dir <dir> server stop``.
+     Use it with the ``hqsrun`` launcher.
    - ``local``: Jobs will be launched locally without using any job scheduler.
    - ``lsf``: Jobs will be launched using the `LSF <https://www.ibm.com/docs/en/spectrum-lsf/10.1.0?topic=lsf-session-scheduler>`__ scheduler.
    - ``oar``: Jobs will be launched using the `OAR <https://oar.imag.fr/>`__ scheduler.
