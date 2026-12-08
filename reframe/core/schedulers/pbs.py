@@ -20,6 +20,7 @@ import reframe.core.schedulers as sched
 import reframe.utility.osext as osext
 from reframe.core.backends import register_scheduler
 from reframe.core.exceptions import JobError, JobSchedulerError
+from reframe.core.schedulers.request import JobRequest
 from reframe.utility import seconds_to_hms, toalphanum
 
 
@@ -70,87 +71,68 @@ class _PbsJob(sched.Job):
         return self._completed
 
 
-@register_scheduler('pbs')
-class PbsJobScheduler(sched.JobScheduler):
+class PbsRequest(JobRequest):
+    prefix = '#PBS'
     TASKS_OPT = ('-l select={num_nodes}:mpiprocs={num_tasks_per_node}'
                  ':ncpus={num_cpus_per_node}')
 
-    def __init__(self):
-        self._prefix = '#PBS'
-        self._submit_timeout = self.get_option('job_submit_timeout')
-        self._sched_access_in_submit = self.get_option(
-            'sched_access_in_submit'
-        )
+    def directives(self):
+        job_name = toalphanum(self.name)[:15]
+        options = [f'-N {job_name}', f'-o {self.stdout}', f'-e {self.stderr}']
+        if self.time_limit is not None:
+            options.append('-l walltime=%d:%d:%d' % seconds_to_hms(self.time_limit))
 
-    def _emit_lselect_option(self, job):
-        if job.num_tasks is not None:
-            num_tasks = job.num_tasks
-            num_tasks_per_node = job.num_tasks_per_node or 1
-            num_cpus_per_task = job.num_cpus_per_task or 1
-            num_nodes = num_tasks // num_tasks_per_node
-            num_cpus_per_node = num_tasks_per_node * num_cpus_per_task
-            select_opt = self.TASKS_OPT.format(
-                num_nodes=num_nodes,
-                num_tasks_per_node=num_tasks_per_node,
-                num_cpus_per_node=num_cpus_per_node
-            )
-        else:
-            select_opt = None
+        resources = []
+        if self.num_tasks is not None:
+            tasks_per_node = self.num_tasks_per_node or 1
+            resources.append(self.TASKS_OPT.format(
+                num_nodes=self.num_tasks // tasks_per_node,
+                num_tasks_per_node=tasks_per_node,
+                num_cpus_per_node=tasks_per_node * (self.num_cpus_per_task or 1),
+            ))
 
-        # Options starting with `-` are emitted in separate lines
-        rem_opts = []
-        verb_opts = []
-        if self._sched_access_in_submit:
-            all_opts = (*job.options, *job.cli_options)
-        else:
-            all_opts = (*job.sched_access, *job.options, *job.cli_options)
-
-        for opt in all_opts:
-            if opt.startswith('-'):
-                rem_opts.append(opt)
-            elif opt.startswith('#'):
-                verb_opts.append(opt)
+        flags, verbatim = [], []
+        for option in self.script_access + self.options + self.cli_options:
+            if option.startswith('-'):
+                flags.append(option)
+            elif self._is_directive(option):
+                verbatim.append(option)
+            elif resources:
+                resources.append(option)
             else:
-                if select_opt is None:
-                    select_opt = f'-l select={opt}'
-                else:
-                    select_opt += f':{opt}'
+                resources.append(f'-l select={option}')
 
-        if select_opt is not None:
-            formatted_opts = [self._format_option(select_opt)]
-        else:
-            formatted_opts = []
+        if resources:
+            options.append(':'.join(resources))
 
-        formatted_opts += [*(self._format_option(opt) for opt in rem_opts),
-                           *verb_opts]
-        return formatted_opts
+        return ([self._as_directive(opt) for opt in options + flags] +
+                verbatim + [f'cd {self.workdir}'])
 
-    def _format_option(self, option):
-        return self._prefix + ' ' + option
+    def submit_args(self):
+        # Required on the command line by the Slurm qsub wrapper.
+        return [*super().submit_args(), '-o', self.stdout, '-e', self.stderr]
+
+
+class TorqueRequest(PbsRequest):
+    TASKS_OPT = '-l nodes={num_nodes}:ppn={num_cpus_per_node}'
+
+
+@register_scheduler('pbs')
+class PbsJobScheduler(sched.JobScheduler):
+    request_cls = PbsRequest
+
+    def __init__(self):
+        self._submit_timeout = self.get_option('job_submit_timeout')
+        self._sched_access_in_submit = self.get_option('sched_access_in_submit')
 
     def make_job(self, *args, **kwargs):
         return _PbsJob(*args, **kwargs)
 
     def emit_preamble(self, job):
-        # The job name is a string of up to 15 alphanumeric characters
-        # where the first character is alphabetic
-        job_name = toalphanum(job.name)[:15]
-        preamble = [
-            self._format_option(f'-N {job_name}'),
-            self._format_option(f'-o {job.stdout}'),
-            self._format_option(f'-e {job.stderr}'),
-        ]
-
-        if job.time_limit is not None:
-            h, m, s = seconds_to_hms(job.time_limit)
-            preamble.append(
-                self._format_option('-l walltime=%d:%d:%d' % (h, m, s)))
-
-        preamble += self._emit_lselect_option(job)
-
-        # PBS starts the job in the home directory by default
-        preamble.append(f'cd {job.workdir}')
-        return preamble
+        job._request = self.request_cls.from_job(
+            job, sched_access_in_submit=self._sched_access_in_submit
+        )
+        return job._request.directives()
 
     def allnodes(self):
         raise NotImplementedError('pbs backend does not support node listing')
@@ -160,14 +142,7 @@ class PbsJobScheduler(sched.JobScheduler):
                                   'node filtering')
 
     def submit(self, job):
-        cmd_parts = ['qsub']
-        if self._sched_access_in_submit:
-            cmd_parts += job.sched_access
-
-        # `-o` and `-e` options are only recognized in command line by the PBS
-        # Slurm wrappers.
-        cmd_parts += ['-o', job.stdout, '-e', job.stderr, job.script_filename]
-        cmd = ' '.join(cmd_parts)
+        cmd = ['qsub', *job._request.submit_args(), job.script_filename]
         completed = _run_strict(cmd, timeout=self._submit_timeout)
         jobid_match = re.search(r'^(?P<jobid>\S+)', completed.stdout)
         if not jobid_match:
@@ -318,7 +293,7 @@ class PbsJobScheduler(sched.JobScheduler):
 
 @register_scheduler('torque')
 class TorqueJobScheduler(PbsJobScheduler):
-    TASKS_OPT = '-l nodes={num_nodes}:ppn={num_cpus_per_node}'
+    request_cls = TorqueRequest
 
     def _query_exit_code(self, job):
         '''Try to retrieve the exit code of a past job.'''
