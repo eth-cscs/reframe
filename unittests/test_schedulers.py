@@ -714,6 +714,32 @@ def test_prepare_pinned_nodes(make_job, slurm_only):
     assert '#SBATCH --nodelist=nid[001-002]' in job.script_contents.splitlines()
 
 
+@pytest.mark.parametrize('backend, submit_output', [
+    ('pbs', '123'),
+    ('pbspro', '123'),
+])
+def test_batch_submit_access_args(backend, submit_output, tmp_path, monkeypatch):
+    scheduler = getscheduler(backend)()
+    scheduler._sched_access_in_submit = True
+    script = str(tmp_path / 'job script.sh')
+    job = Job.create(scheduler, getlauncher('local')(), name='test',
+                     workdir=str(tmp_path), script_filename=script,
+                     sched_access=['-A acct'])
+    prepare_job(job)
+    assert '-A acct' not in job.script_contents
+
+    run = Mock()
+    run.return_value.stdout = submit_output
+    module = 'pbs' if backend == 'pbspro' else backend
+    monkeypatch.setattr(f'reframe.core.schedulers.{module}._run_strict', run)
+    job.submit()
+
+    access = ['-A', 'acct']
+    expected = ['qsub', *access, '-o', job.stdout, '-e', job.stderr, script]
+
+    assert run.call_args.args == (expected,)
+
+
 def test_sched_access_in_submit(make_job, monkeypatch):
     job = make_job(sched_access=['--constraint=c1', '-A acct'])
     job.options = ['--constraint=c2', '--xyz']
