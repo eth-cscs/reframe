@@ -56,7 +56,7 @@ reframe = "reframe.frontend.cli:main"
 
 [project.optional-dependencies]
 analytics = ["duckdb ~= 1.5", "pyarrow ~= 25.0"]
-analytics-legacy = ["polars ~= 1.39"]
+analytics-legacy = ["polars >= 1.39,< 3.0"]
 graylog = ["pygelf ~= 0.4"]
 
 [dependency-groups]

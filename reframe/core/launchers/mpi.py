@@ -3,14 +3,37 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-import semver
+import dataclasses
 import re
+
+import semver
 
 import reframe.utility.osext as osext
 from reframe.core.backends import register_launcher
 from reframe.core.launchers import JobLauncher
 from reframe.core.logging import getlogger
-from reframe.utility import seconds_to_hms
+from reframe.core.schedulers.slurm import SlurmRequest
+
+
+def slurm_version():
+    '''Return the Slurm version of ``srun``, or :obj:`None` if unknown.
+
+    :meta private:
+    '''
+
+    try:
+        out = osext.run_command('srun --version')
+    except Exception:
+        return None
+
+    match = re.search(r'slurm(-wlm)? (\d+)\.(\d+)\.(\d+)', out.stdout)
+    if not match:
+        return None
+
+    # We cannot pass to semver strings like 22.05.1 directly because it is not
+    # a valid version string for semver. We need to remove all the leading
+    # zeros.
+    return semver.VersionInfo(match.group(2), match.group(3), match.group(4))
 
 
 @register_launcher('srun')
@@ -18,30 +41,14 @@ class SrunLauncher(JobLauncher):
     def __init__(self):
         self.options = []
         self.use_cpus_per_task = True
-        try:
-            out = osext.run_command('srun --version')
-            match = re.search(r'slurm(-wlm)? (\d+)\.(\d+)\.(\d+)', out.stdout)
-            if match:
-                # We cannot pass to semver strings like 22.05.1 directly
-                # because it is not a valid version string for semver. We
-                # need to remove all the leading zeros.
-                slurm_version = (
-                    semver.VersionInfo(
-                        match.group(2), match.group(3), match.group(4)
-                    )
-                )
-                if slurm_version < semver.VersionInfo(22, 5, 0):
-                    self.use_cpus_per_task = False
-            else:
-                getlogger().debug(
-                    'could not get version of Slurm, --cpus-per-task will be '
-                    'set according to the num_cpus_per_task attribute'
-                )
-        except Exception:
+        slurm_ver = slurm_version()
+        if slurm_ver is None:
             getlogger().debug(
                 'could not get version of Slurm, --cpus-per-task will be set '
                 'according to the num_cpus_per_task attribute'
             )
+        elif slurm_ver < semver.VersionInfo(22, 5, 0):
+            self.use_cpus_per_task = False
 
     def command(self, job):
         ret = ['srun']
@@ -140,41 +147,48 @@ class MpiexecLauncher(JobLauncher):
 @register_launcher('srunalloc')
 class SrunAllocationLauncher(JobLauncher):
     def command(self, job):
-        ret = ['srun']
-        if job.name:
-            ret += ['--job-name=%s' % job.name]
+        request = SlurmRequest.from_job(
+            job, sched_access_in_submit=False, use_nodes_option=False
+        )
+        return ['srun', *request.srun_args()]
 
-        if job.time_limit:
-            h, m, s = seconds_to_hms(job.time_limit)
-            ret += ['--time=%d:%d:%d' % (h, m, s)]
 
-        if job.num_tasks:
-            ret += ['--ntasks=%s' % str(job.num_tasks)]
+@register_launcher('hqsrun')
+class HyperQueueSrunLauncher(SrunAllocationLauncher):
+    '''Launcher for jobs of the ``hyperqueue`` scheduler.
 
-        if job.num_tasks_per_node:
-            ret += ['--ntasks-per-node=%s' % str(job.num_tasks_per_node)]
+    Restricts ``srun`` to the nodes that HyperQueue assigned to the job.
+    '''
 
-        if job.num_tasks_per_core:
-            ret += ['--ntasks-per-core=%s' % str(job.num_tasks_per_core)]
+    def __init__(self):
+        super().__init__()
 
-        if job.num_tasks_per_socket:
-            ret += ['--ntasks-per-socket=%s' % str(job.num_tasks_per_socket)]
+        # Slurm 20.11 up to 22.05 needs `--overlap` to share the CPUs of the
+        # HQ worker's step; older versions share them anyway and lack the
+        # option
+        version = slurm_version()
+        self.use_overlap = (
+            version is None or
+            semver.VersionInfo(20, 11, 0) <= version <
+            semver.VersionInfo(22, 5, 0)
+        )
 
-        if job.num_cpus_per_task:
-            ret += ['--cpus-per-task=%s' % str(job.num_cpus_per_task)]
-
-        if job.exclusive_access:
-            ret += ['--exclusive']
-
-        if job.use_smt is not None:
-            hint = 'multithread' if job.use_smt else 'nomultithread'
-            ret += ['--hint=%s' % hint]
-
-        for opt in job.options + job.cli_options:
-            if opt.startswith('#'):
-                continue
-
-            ret.append(opt)
+    def command(self, job):
+        request = dataclasses.replace(
+            SlurmRequest.from_job(job, sched_access_in_submit=False,
+                                  use_nodes_option=False),
+            # Already in the allocation, which the step inherits
+            options=(), cli_options=(),
+            # HQ gives the job whole workers
+            exclusive_access=False,
+        )
+        ret = ['srun', *request.srun_args(),
+               # Expand to nothing outside HQ, so the job script can still
+               # be run by hand inside an allocation
+               '${HQ_NUM_NODES:+--nodes=$HQ_NUM_NODES}',
+               '${HQ_NODE_FILE:+--nodefile=$HQ_NODE_FILE}']
+        if self.use_overlap:
+            ret.append('--overlap')
 
         return ret
 

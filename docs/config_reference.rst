@@ -305,6 +305,20 @@ System Partition Configuration
    Supported schedulers are the following:
 
    - ``flux``: Jobs will be launched using the `Flux Framework <https://flux-framework.org/>`_ scheduler.
+   - ``hyperqueue``: Jobs will be launched as `HyperQueue <https://it4innovations.github.io/hyperqueue/>`__ jobs.
+     HyperQueue requests Slurm allocations for its workers itself, using the ``hq_alloc_*`` scheduler options, and runs each job on whole nodes of an allocation.
+     A job gets ``num_tasks / num_tasks_per_node`` nodes, rounded up; if the test does not set :attr:`~reframe.core.pipeline.RegressionTest.num_tasks_per_node`, it gets one node per task, so multi-task tests should set it.
+     The allocations are always requested with ``--exclusive``.
+
+     The allocations get the same ``#SBATCH`` options as the job would get with the ``slurm`` backend, from the partition's :attr:`~config.systems.partitions.access`, the job options and the test's resources, except for the job name, output, time limit and the task layout, such as ``--ntasks-per-node`` and ``--cpus-per-task``.
+     HyperQueue sets the name, output and time limit of the allocations itself, and the task layout is passed to ``srun`` by the ``hqsrun`` launcher instead.
+     Jobs whose allocation options and node count are the same share a HyperQueue server, and so its allocations.
+
+     The following are not supported: job options that are not ``#SBATCH`` options, such as ``#DW ...``, job arrays, pinning jobs to nodes with :option:`--distribute`, and flexible node allocation.
+
+     The ``hq`` binary must be in the ``PATH`` and in the same path on the compute nodes, and :attr:`~config.systems.partitions.sched_options.hq_server_prefix` must be on a filesystem that is shared with the compute nodes.
+     ReFrame stops its HyperQueue servers when it exits; if it is killed with ``SIGKILL``, they keep running and must be stopped by hand with ``hq --server-dir <dir> server stop``.
+     Use it with the ``hqsrun`` launcher.
    - ``local``: Jobs will be launched locally without using any job scheduler.
    - ``lsf``: Jobs will be launched using the `LSF <https://www.ibm.com/docs/en/spectrum-lsf/10.1.0?topic=lsf-session-scheduler>`__ scheduler.
    - ``oar``: Jobs will be launched using the `OAR <https://oar.imag.fr/>`__ scheduler.
@@ -602,6 +616,119 @@ System Partition Configuration
    This option is relevant for the Slurm backends only.
 
 
+.. py:attribute:: systems.partitions.sched_options.hq_alloc_time_limit
+
+   :required: Yes, for the ``hyperqueue`` backend
+   :default: ``null``
+
+   The time limit of each allocation that HyperQueue requests for its workers, in seconds.
+   It must be set for the ``hyperqueue`` backend, and it must be longer than 60 seconds.
+
+   A test can only run inside a single allocation, and its worker starts a little after the allocation does.
+   So the :attr:`~reframe.core.pipeline.RegressionTest.time_limit` of a test must be at least 60 seconds shorter than this option; otherwise, the test fails at submission.
+   A test with a time limit starts only on a worker that has at least that much time left, so a test whose time limit is close to this value may wait for a new allocation.
+   A test that is still running when its allocation ends fails; it is not restarted.
+
+   This option is relevant for the ``hyperqueue`` backend only.
+
+   .. versionadded:: 5.0
+
+   .. seealso:: `HyperQueue: Time limit <https://it4innovations.github.io/hyperqueue/stable/deployment/allocation/#time-limit>`__
+
+
+.. py:attribute:: systems.partitions.sched_options.hq_alloc_backlog
+
+   :required: No
+   :default: ``1``
+
+   The maximum number of allocations that HyperQueue keeps queued, i.e., waiting to start, in Slurm.
+   It must be a positive integer.
+
+   This option is relevant for the ``hyperqueue`` backend only.
+
+   .. versionadded:: 5.0
+
+   .. seealso:: `HyperQueue: Backlog <https://it4innovations.github.io/hyperqueue/stable/deployment/allocation/#backlog>`__
+
+
+.. py:attribute:: systems.partitions.sched_options.hq_alloc_max_worker_count
+
+   :required: No
+   :default: ``null``
+
+   The maximum number of HyperQueue workers that can be queued or running at the same time across all allocations of a HyperQueue server.
+   If ``null``, the number of workers is limited only by Slurm.
+
+   ReFrame starts a HyperQueue server for each combination of allocation options and node count, so this limit applies to each such combination separately, not to the whole partition.
+
+   This option is relevant for the ``hyperqueue`` backend only.
+
+   .. versionadded:: 5.0
+
+   .. seealso:: `HyperQueue: Maximum worker count <https://it4innovations.github.io/hyperqueue/stable/deployment/allocation/#maximum-worker-count>`__
+
+
+.. py:attribute:: systems.partitions.sched_options.hq_alloc_idle_timeout
+
+   :required: No
+   :default: ``null``
+
+   The time in seconds after which an idle HyperQueue worker stops, releasing its allocation once all its workers have stopped.
+   If ``null``, HyperQueue's default is used.
+
+   This option is relevant for the ``hyperqueue`` backend only.
+
+   .. versionadded:: 5.0
+
+   .. seealso:: `HyperQueue: Idle timeout <https://it4innovations.github.io/hyperqueue/stable/deployment/allocation/#idle-timeout>`__
+
+
+.. py:attribute:: systems.partitions.sched_options.hq_alloc_worker_launch_cmd
+
+   :required: No
+   :default: ``null``
+
+   The command that starts the HyperQueue workers on the nodes of an allocation.
+
+   If ``null``, ReFrame chooses the command based on the Slurm version:
+   ``srun --external-launcher --ntasks-per-node=1`` for Slurm 23.11 or later, and ``srun --overlap --ntasks-per-node=1 --cpu-bind=none --mem-bind=none`` otherwise.
+   Set this option if neither command works on your system.
+
+   This option is relevant for the ``hyperqueue`` backend only.
+
+   .. versionadded:: 5.0
+
+
+.. py:attribute:: systems.partitions.sched_options.hq_server_prefix
+
+   :required: No
+   :default: ``"${HOME}/.reframe/hq"``
+
+   The directory where ReFrame creates the directories of its HyperQueue servers.
+   It must be on a filesystem that is shared with the compute nodes, since the HyperQueue workers read the server directory to connect to their server.
+
+   The directory of a server holds its logs and is removed when the server stops, unless anything in HyperQueue failed.
+
+   This option is relevant for the ``hyperqueue`` backend only.
+
+   .. versionadded:: 5.0
+
+
+.. py:attribute:: systems.partitions.sched_options.hq_server_host
+
+   :required: No
+   :default: ``null``
+
+   The hostname or IP address of the login node, under which the HyperQueue workers connect to their server.
+   If ``null``, HyperQueue uses the hostname of the login node.
+
+   Set this option if the compute nodes cannot resolve the hostname of the login node, or resolve it to an address that they cannot reach.
+
+   This option is relevant for the ``hyperqueue`` backend only.
+
+   .. versionadded:: 5.0
+
+
 .. py:attribute:: systems.partitions.launcher
 
    :required: Yes
@@ -611,6 +738,16 @@ System Partition Configuration
 
    - ``alps``: Parallel programs will be launched using the `Cray ALPS <https://pubs.cray.com/content/S-2393/CLE%205.2.UP03/cle-xc-system-administration-guide-s-2393-5203-xc/the-aprun-client>`__ ``aprun`` command.
    - ``clush``: Parallel programs will be launched using the `ClusterShell <http://clustershell.readthedocs.org/>`__ ``clush`` command. This launcher uses the partition's :attr:`~config.systems.partitions.access` property in order to determine the options to be passed to ``clush``.
+   - ``hqsrun``: Parallel programs will be launched using `Slurm <https://slurm.schedmd.com/srun.html>`__'s ``srun`` command on the nodes that HyperQueue assigned to the job, with the same options as ``srunalloc``, except for the job options, which ``srun`` inherits from the allocation, and ``--exclusive``, since HyperQueue gives each job whole nodes.
+     This launcher is meant for the ``hyperqueue`` scheduler.
+
+     .. note::
+        Jobs of the ``hyperqueue`` scheduler run inside the Slurm job step that started the HyperQueue worker, so they inherit its Slurm environment variables.
+        In particular, ``SLURM_CPU_BIND`` and ``SLURM_MEM_BIND`` are set to ``none``, so ``srun`` does not bind CPUs or memory unless asked to, regardless of the site's default binding.
+        Tests that rely on a specific binding should pass ``--cpu-bind`` and ``--mem-bind`` explicitly, instead of relying on the site defaults.
+
+     .. note::
+        With Slurm 20.11 up to, but not including, 22.05, or if the Slurm version cannot be determined, ``--overlap`` is also passed, so that the job can share the CPUs of the Slurm job step that runs the HyperQueue worker.
    - ``ibrun``: Parallel programs will be launched using the ``ibrun`` command.
      This is a custom parallel program launcher used at `TACC <https://portal.tacc.utexas.edu/user-guides/stampede2>`__.
    - ``local``: No parallel program launcher will be used.

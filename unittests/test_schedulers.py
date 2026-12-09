@@ -9,8 +9,10 @@ import re
 import signal
 import socket
 import time
+from unittest.mock import Mock, create_autospec
 
 import reframe.core.runtime as rt
+import reframe.core.schedulers.hyperqueue as hq
 import reframe.utility.osext as osext
 import unittests.utility as test_util
 from reframe.core.backends import (getlauncher, getscheduler)
@@ -28,7 +30,7 @@ def launcher():
     return getlauncher('local')
 
 
-@pytest.fixture(params=['flux', 'local', 'lsf', 'oar', 'pbs',
+@pytest.fixture(params=['flux', 'hyperqueue', 'local', 'lsf', 'oar', 'pbs',
                         'sge', 'slurm', 'ssh', 'squeue', 'torque'])
 def scheduler(request):
     try:
@@ -399,6 +401,15 @@ def _expected_ssh_directives_no_tasks(job):
     return set()
 
 
+def _expected_hyperqueue_directives(job):
+    # The options go to the HyperQueue allocations
+    return set()
+
+
+_expected_hyperqueue_directives_minimal = _expected_hyperqueue_directives
+_expected_hyperqueue_directives_no_tasks = _expected_hyperqueue_directives
+
+
 def test_prepare(fake_job):
     sched_name = fake_job.scheduler.registered_name
     if sched_name == 'pbs':
@@ -565,6 +576,26 @@ def test_submit_unqualified_hostnames(make_exec_ctx, make_job, local_only):
     assert minimal_job.nodelist == [hostname]
 
 
+@pytest.mark.parametrize('job_options, cli_options, expected_array', [
+    (['--array=0-1'], [], True),
+    ([], ['-a 0-1'], True),
+    ([], [], False),
+])
+def test_prepare_job_array(make_job, slurm_only, job_options, cli_options,
+                           expected_array):
+    job = make_job(sched_options=cli_options)
+    job.options = job_options
+    prepare_job(job)
+
+    assert job.is_array is expected_array
+    suffix = '_%a' if expected_array else ''
+    with open(job.script_filename) as fp:
+        lines = fp.read().splitlines()
+
+    assert f'#SBATCH --output={job.stdout}{suffix}' in lines
+    assert f'#SBATCH --error={job.stderr}{suffix}' in lines
+
+
 def test_submit_job_array(make_job, slurm_only, exec_ctx):
     job = make_job(sched_access=exec_ctx.access)
     job.options = ['--array=0-1']
@@ -644,9 +675,11 @@ def test_no_empty_lines_in_preamble(minimal_job):
         assert line != ''
 
 
-def test_combined_access_constraint(make_job, slurm_only):
+@pytest.mark.parametrize('option', ['-C c2&c3', '--constraint=c2&c3',
+                                    '--constraint c2&c3'])
+def test_combined_access_constraint(make_job, slurm_only, option):
     job = make_job(sched_access=['--constraint=c1', '-A acct', '-p part'])
-    job.options = ['-C c2&c3']
+    job.options = [option]
     prepare_job(job)
     with open(job.script_filename) as fp:
         script_content = fp.read()
@@ -684,12 +717,55 @@ def test_combined_access_verbatim_constraint(make_job, slurm_only):
     assert re.search(r'(?m)^#SBATCH -C c3$', script_content)
 
 
-def test_sched_access_in_submit(make_job):
+def test_prepare_pinned_nodes(make_job, slurm_only):
+    job = make_job()
+    job.pin_nodes = ['nid001', 'nid002']
+    prepare_job(job)
+    assert '#SBATCH --nodelist=nid[001-002]' in job.script_contents.splitlines()
+
+
+@pytest.mark.parametrize('backend, submit_output', [
+    ('pbs', '123'), ('pbspro', '123'), ('torque', '123'),
+    ('oar', 'OAR_JOB_ID=123'), ('lsf', 'Job <123> is submitted'),
+    ('sge', 'Your job 123'),
+])
+def test_batch_submit_access_args(backend, submit_output, tmp_path, monkeypatch):
+    scheduler = getscheduler(backend)()
+    scheduler._sched_access_in_submit = True
+    script = str(tmp_path / 'job script.sh')
+    job = Job.create(scheduler, getlauncher('local')(), name='test',
+                     workdir=str(tmp_path), script_filename=script,
+                     sched_access=['-A acct'])
+    prepare_job(job)
+    assert '-A acct' not in job.script_contents
+
+    run = Mock()
+    run.return_value.stdout = submit_output
+    module = 'pbs' if backend in ('pbspro', 'torque') else backend
+    monkeypatch.setattr(f'reframe.core.schedulers.{module}._run_strict', run)
+    job.submit()
+
+    access = ['-A', 'acct']
+    if backend == 'oar':
+        expected = ['oarsub', *access, '-S', script]
+    elif backend == 'lsf':
+        expected = ['bsub', *access]
+    else:
+        if backend == 'sge':
+            access = []  # SGE ignores partition access.
+
+        expected = ['qsub', *access, '-o', job.stdout, '-e', job.stderr, script]
+
+    assert run.call_args.args == (expected,)
+
+
+def test_sched_access_in_submit(make_job, monkeypatch):
     job = make_job(sched_access=['--constraint=c1', '-A acct'])
     job.options = ['--constraint=c2', '--xyz']
     job.scheduler._sched_access_in_submit = True
 
-    if job.scheduler.registered_name in ('flux', 'local', 'ssh'):
+    if job.scheduler.registered_name in ('flux', 'hyperqueue', 'local',
+                                         'ssh'):
         pytest.skip('not relevant for this scheduler backend')
 
     prepare_job(job)
@@ -702,6 +778,13 @@ def test_sched_access_in_submit(make_job):
     if job.scheduler.registered_name in ('slurm', 'squeue'):
         # Constraints are combined in `sched_access` for Slurm backends
         assert '--constraint' not in script_content
+        sbatch = Mock()
+        sbatch.return_value.stdout = 'Submitted batch job 123'
+        monkeypatch.setattr(job.scheduler, 'sbatch', sbatch)
+        job.submit()
+        sbatch.assert_called_once_with([
+            '--constraint=(c1)&(c2)', '-A', 'acct', job.script_filename
+        ])
     else:
         assert '--constraint=c1' not in script_content
 
@@ -740,7 +823,8 @@ def test_guess_num_tasks(minimal_job, scheduler):
 
 @pytest.fixture
 def drain_nodes(scheduler):
-    if scheduler.registered_name in {'squeue', 'slurm', 'pbs', 'torque'}:
+    if scheduler.registered_name in {'squeue', 'slurm', 'pbs', 'torque',
+                                     'hyperqueue'}:
         osext.run_command(
             'sudo scontrol update nodename=nid[00-02] state=drain reason="unit tests"',  # noqa: E501
             check=True
@@ -1198,6 +1282,15 @@ def test_flex_alloc_valid_constraint_opt(make_flexible_job):
     assert job.num_tasks == 12
 
 
+def test_flex_alloc_combines_access_and_job_constraints(make_flexible_job):
+    job = make_flexible_job('idle', sched_access=['-C f3'])
+    job.options = ['--constraint f1']
+    prepare_job(job)
+
+    # Both idle nodes have f1, but only nid0003 also has f3.
+    assert job.num_tasks == job.num_tasks_per_node
+
+
 def test_flex_alloc_valid_multiple_constraints(make_flexible_job):
     job = make_flexible_job('all')
     job.options = ['-C f1&f3']
@@ -1628,3 +1721,314 @@ def test_slurm_node_is_down(slurm_node_allocated,
     assert not slurm_only().is_node_down(slurm_node_allocated)
     assert not slurm_only().is_node_down(slurm_node_idle)
     assert slurm_only().is_node_down(slurm_node_nopart)
+
+
+# HyperQueue backend tests that do not need HyperQueue
+
+@pytest.fixture
+def hq_server(tmp_path):
+    server = create_autospec(hq._HQServer, instance=True)
+    server.server_dir = tmp_path / 'server'
+    server.alive = True
+    server.start_error = None
+    return server
+
+
+@pytest.fixture
+def hq_sched(make_exec_ctx, hq_server):
+    make_exec_ctx(test_util.TEST_CONFIG_FILE, 'generic')
+
+    class _Scheduler(hq.HyperQueueJobScheduler):
+        def get_option(self, name):
+            if name == 'hq_alloc_time_limit':
+                return 3600
+
+            return super().get_option(name)
+
+    sched = _Scheduler()
+    sched._server_type = Mock(return_value=hq_server)
+    return sched
+
+
+@pytest.fixture
+def make_hq_job(hq_sched, hq_server, tmp_path):
+    def _make_hq_job(jobid=None, state=None, **attrs):
+        job = Job.create(hq_sched, getlauncher('local')(),
+                         name=f'job{jobid}', workdir=tmp_path,
+                         script_filename='job.sh', stdout='job.out',
+                         stderr='job.err',
+                         sched_access=['--constraint=c1', '-p part'],
+                         sched_options=['--qos=high'])
+        for attr, value in attrs.items():
+            setattr(job, attr, value)
+
+        if jobid is not None:
+            job._hq_server = hq_server
+            job._jobid = str(jobid)
+            job._state = state
+            job._submit_time = time.time()
+
+        return job
+
+    return _make_hq_job
+
+
+@pytest.fixture
+def hq_alloc_job(make_hq_job):
+    return make_hq_job(num_tasks=16, num_tasks_per_node=2,
+                       num_cpus_per_task=18, time_limit='5m',
+                       use_smt=False,
+                       options=['--constraint c2', '--account=acct'])
+
+
+def test_hq_alloc_request(hq_alloc_job):
+    request = hq._HQSlurmAllocRequest.from_job(hq_alloc_job)
+    assert request.max_workers_per_alloc == 8
+
+    # Only the options that select the nodes, with `--exclusive` always
+    assert request.manager_args() == [
+        '--exclusive',
+        '--constraint=(c1)&(c2)',
+        '-p part',
+        '--account=acct',
+        '--qos=high',
+    ]
+
+
+def test_hq_alloc_request_nodes_rounded_up(make_hq_job):
+    job = make_hq_job(num_tasks=5, num_tasks_per_node=2)
+    assert hq._HQSlurmAllocRequest.from_job(job).max_workers_per_alloc == 3
+
+    # One node per task without `num_tasks_per_node`
+    job = make_hq_job(num_tasks=5)
+    assert hq._HQSlurmAllocRequest.from_job(job).max_workers_per_alloc == 5
+
+
+def test_hq_alloc_request_shared(hq_alloc_job, make_hq_job):
+    # Jobs that differ only in what does not go to the allocation share it
+    other = make_hq_job(num_tasks=8, num_tasks_per_node=1,
+                        num_cpus_per_task=4, time_limit='10m',
+                        use_smt=True, exclusive_access=True,
+                        options=['--constraint c2', '--account=acct'])
+    assert (hq._HQSlurmAllocRequest.from_job(hq_alloc_job) ==
+            hq._HQSlurmAllocRequest.from_job(other))
+
+    # A different node count or node options do not
+    other.num_tasks = 16
+    assert (hq._HQSlurmAllocRequest.from_job(hq_alloc_job) !=
+            hq._HQSlurmAllocRequest.from_job(other))
+
+    other.num_tasks = 8
+    other.options = ['--constraint c3', '--account=acct']
+    assert (hq._HQSlurmAllocRequest.from_job(hq_alloc_job) !=
+            hq._HQSlurmAllocRequest.from_job(other))
+
+
+def test_hq_alloc_request_verbatim(make_hq_job):
+    job = make_hq_job(options=['#SBATCH --mem=0'])
+    assert '--mem=0' in hq._HQSlurmAllocRequest.from_job(job).manager_args()
+
+    job.options = ['#DW jobdw capacity=100GB']
+    request = hq._HQSlurmAllocRequest.from_job(job)
+    with pytest.raises(JobSchedulerError, match='#DW jobdw'):
+        request.manager_args()
+
+
+@pytest.mark.parametrize('attrs', [
+    {'options': ['--array=0-1']},
+    {'pin_nodes': ['nid001']},
+])
+def test_hq_alloc_request_unsupported(make_hq_job, attrs):
+    job = make_hq_job(**attrs)
+    with pytest.raises(JobSchedulerError, match='not supported'):
+        hq._HQSlurmAllocRequest.from_job(job)
+
+
+def _hq_alloc_options(**kwargs):
+    return hq._HQAllocOptions(**{
+        'time_limit': 3600,
+        'backlog': 1,
+        'max_worker_count': None,
+        'idle_timeout': None,
+        'worker_launch_cmd': 'srun --external-launcher --ntasks-per-node=1',
+        **kwargs
+    })
+
+
+def test_hq_alloc_add_args(hq_alloc_job):
+    request = hq._HQSlurmAllocRequest.from_job(hq_alloc_job)
+    common = [
+        'slurm',
+        '--time-limit=3600s',
+        '--backlog=1',
+        '--max-workers-per-alloc=8',
+        '--worker-launch-cmd=srun --external-launcher --ntasks-per-node=1',
+    ]
+    manager_args = ['--', *request.manager_args()]
+    assert _hq_alloc_options().alloc_add_args(request) == [*common,
+                                                           *manager_args]
+
+    options = _hq_alloc_options(max_worker_count=4, idle_timeout=30)
+    assert options.alloc_add_args(request) == [
+        *common, '--max-worker-count=4', '--idle-timeout=30s', *manager_args
+    ]
+
+
+@pytest.mark.parametrize('time_limit, fits', [
+    (None, True), (3540, True), (3541, False), (3600, False),
+])
+def test_hq_alloc_options_check(make_hq_job, time_limit, fits):
+    job = make_hq_job(time_limit=time_limit)
+    if fits:
+        _hq_alloc_options().check(job)
+    else:
+        with pytest.raises(JobError, match='at least 60s shorter'):
+            _hq_alloc_options().check(job)
+
+
+def test_hq_alloc_options_time_limit_required(make_exec_ctx):
+    make_exec_ctx(test_util.TEST_CONFIG_FILE, 'generic')
+    with pytest.raises(ConfigError, match='hq_alloc_time_limit'):
+        hq._HQAllocOptions.from_scheduler(hq.HyperQueueJobScheduler())
+
+
+@pytest.mark.parametrize('task, state, exitcode', [
+    ({'state': 'waiting'}, 'WAITING', None),
+    ({'state': 'running'}, 'RUNNING', None),
+    ({'state': 'finished'}, 'FINISHED', 0),
+    ({'state': 'canceled'}, 'CANCELLED', None),
+    ({'state': 'failed',
+      'error': 'Program terminated with exit code 3.'}, 'FAILED', 3),
+    ({'state': 'failed',
+      'error': 'Program terminated with exit code -9.'}, 'FAILED', -9),
+    ({'state': 'failed', 'error': 'Time limit reached'}, 'TIMEOUT', -1),
+    ({'state': 'failed', 'error': 'custom message'}, 'FAILED', -1),
+    ({'state': 'failed'}, 'FAILED', -1),
+])
+def test_hq_job_update_state(make_hq_job, task, state, exitcode):
+    job = make_hq_job(1, state='WAITING')
+    job._update_state(task)
+    assert job.state == state
+    assert job.exitcode == exitcode
+    assert job.scheduler.finished(job) == (state not in ('WAITING',
+                                                         'RUNNING'))
+
+
+def test_hq_job_submit_args(make_hq_job, tmp_path):
+    job = make_hq_job()
+    common = [
+        '--name=jobNone',
+        f'--cwd={tmp_path.resolve()}',
+        f'--stdout={tmp_path.resolve() / "job.out"}',
+        f'--stderr={tmp_path.resolve() / "job.err"}',
+        '--nodes=2',
+        '--crash-limit=never-restart',
+    ]
+    assert job._hq_submit_args(2) == common
+
+    job.time_limit = '5m'
+    assert job._hq_submit_args(2) == [
+        *common, '--time-limit=300s', '--time-request=300s'
+    ]
+
+
+def test_hq_submit(hq_sched, hq_server, hq_alloc_job, tmp_path):
+    hq_server.submit.return_value = '7'
+    hq_alloc_job.submit()
+
+    request = hq._HQSlurmAllocRequest.from_job(hq_alloc_job)
+    alloc_add_args = hq_sched._alloc_options.alloc_add_args(request)
+    hq_sched._server_type.assert_called_once_with(hq_sched._server_prefix,
+                                                  alloc_add_args, host=None)
+    hq_server.submit.assert_called_once_with(
+        hq_alloc_job._hq_submit_args(8),
+        str(tmp_path.resolve() / 'job.sh')
+    )
+    assert hq_alloc_job.jobid == '7'
+    assert hq_alloc_job._hq_server is hq_server
+
+
+def test_hq_submit_reuses_server(hq_sched, hq_alloc_job, make_hq_job):
+    hq_alloc_job.submit()
+    make_hq_job(num_tasks=16, num_tasks_per_node=2,
+                options=['--constraint c2', '--account=acct']).submit()
+    hq_sched._server_type.assert_called_once()
+
+
+def test_hq_submit_time_limit(hq_sched, hq_server, make_hq_job):
+    with pytest.raises(JobError, match='hq_alloc_time_limit'):
+        make_hq_job(time_limit='1h').submit()
+
+    hq_sched._server_type.assert_not_called()
+
+
+def test_hq_submit_start_error(hq_sched, hq_server, make_hq_job):
+    hq_server.start_error = JobSchedulerError('failed to start')
+    for _ in range(2):
+        with pytest.raises(JobSchedulerError, match='failed to start'):
+            make_hq_job().submit()
+
+    # A server that failed to start is not retried
+    hq_sched._server_type.assert_called_once()
+    hq_server.submit.assert_not_called()
+
+
+def _hq_job_info(jobid, **task):
+    return {'info': {'id': jobid}, 'tasks': [task]}
+
+
+def test_hq_poll(hq_sched, hq_server, make_hq_job):
+    jobs = [make_hq_job(1, 'RUNNING'), make_hq_job(2, 'RUNNING')]
+    done = make_hq_job(3, 'FINISHED')
+    hq_server.job_info.return_value = {
+        '1': _hq_job_info(1, state='finished'),
+        '2': _hq_job_info(2, state='running'),
+    }
+    hq_sched.poll(*jobs, done, None)
+
+    # One query for the unfinished jobs of the server
+    hq_server.job_info.assert_called_once_with(['1', '2'])
+    assert jobs[0].state == 'FINISHED'
+    assert jobs[1].state == 'RUNNING'
+
+
+def test_hq_poll_server_died(hq_sched, hq_server, make_hq_job):
+    job = make_hq_job(1, 'RUNNING')
+    hq_server.alive = False
+    hq_sched.poll(job)
+
+    hq_server.job_info.assert_not_called()
+    assert job.state == 'FAILED'
+    with pytest.raises(JobError, match='HyperQueue server died'):
+        job.finished()
+
+
+def test_hq_poll_max_pending_time(hq_sched, hq_server, make_hq_job):
+    waiting = make_hq_job(1, 'WAITING', max_pending_time=60)
+    running = make_hq_job(2, 'RUNNING', max_pending_time=60)
+    waiting._submit_time = running._submit_time = time.time() - 61
+    hq_server.job_info.return_value = {
+        '1': _hq_job_info(1, state='waiting'),
+        '2': _hq_job_info(2, state='running'),
+    }
+    hq_sched.poll(waiting, running)
+
+    # Only the job that is still waiting is cancelled
+    hq_server.cancel.assert_called_once_with('1')
+    hq_server.job_info.return_value['1'] = _hq_job_info(1, state='canceled')
+    hq_sched.poll(waiting, running)
+    assert waiting.state == 'CANCELLED'
+    with pytest.raises(JobError, match='maximum pending time exceeded'):
+        waiting.finished()
+
+    assert not running.finished()
+
+
+def test_hq_cancel(hq_sched, hq_server, make_hq_job):
+    make_hq_job(1, 'RUNNING').cancel()
+    make_hq_job(2, 'FINISHED').cancel()
+    hq_server.alive = False
+    make_hq_job(3, 'RUNNING').cancel()
+
+    # Finished jobs and jobs of a dead server are not cancelled
+    hq_server.cancel.assert_called_once_with('1')
