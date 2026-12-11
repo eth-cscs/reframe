@@ -423,6 +423,38 @@ def test_file_handler_timestamp(make_exec_ctx, config_file,
     assert os.path.exists(filename)
 
 
+def test_file_handler_timestamp_default_datefmt(make_exec_ctx, config_file,
+                                                logfile, logging_sandbox):
+    # `timestamp: true` falls back to `datefmt`, whose default contains `%f`
+    make_exec_ctx(
+        config_file({
+            'level': 'info',
+            'handlers': [
+                {
+                    'type': 'file',
+                    'name': str(logfile),
+                    'level': 'warning',
+                    'format': '%(message)s',
+                    'datefmt': '%FT%T.%f',
+                    'timestamp': True,
+                    'append': True,
+                },
+            ],
+            'handlers_perflog': []
+        })
+    )
+    rlog.configure_logging(rt.runtime().site_config)
+    rlog.getlogger().warning('foo')
+    base, ext = os.path.splitext(logfile)
+    logdir = os.path.dirname(logfile)
+    created = [f for f in os.listdir(logdir)
+               if f.startswith(os.path.basename(base) + '_')]
+    assert len(created) == 1
+    assert '%' not in created[0]
+    assert re.search(r'_\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\.log$',
+                     created[0])
+
+
 def test_syslog_handler(make_exec_ctx, config_file, logging_sandbox):
     import platform
 
